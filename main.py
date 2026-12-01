@@ -186,7 +186,7 @@ except ImportError:
     apply_update = None
 
 # Nho tang so nay moi lan ban tag + push ban moi (vd tag v1.0.1 -> "1.0.1")
-APP_VERSION = "1.1.11"
+APP_VERSION = "1.1.12"
 
 
 IMAGE_EXTENSIONS = (".psd", ".psb", ".tif", ".tiff")
@@ -1871,7 +1871,7 @@ try {
   // Try a normal save first. A .psd file has a hard 2GB data limit; once a
   // (resized-up, or just large/many-layered) file crosses that, Photoshop
   // throws here instead of saving. In that case, fall back to saving as
-  // Large Document Format (.psb), which has no practical size limit, and
+  // Large Document Format (.psb) via the Action Manager, which has no practical size limit, and
   // remove the old .psd so it doesn't linger alongside the replacement.
   try {
     doc.close(SaveOptions.SAVECHANGES);
@@ -1879,19 +1879,28 @@ try {
   } catch (saveErr) {
     var savedAsPsb = false;
     try {
-      var psbPath = FILE_PATH.replace(/\.psd$/i, '.psb');
-      if (psbPath === FILE_PATH) { psbPath = FILE_PATH + '.psb'; }
+      // New name = same file name with the extension swapped to .psb
+      var psbPath = FILE_PATH.replace(/\.[^.\/\\]+$/, '') + '.psb';
 
-      var psbOptions = new LargeDocumentFormatSaveOptions();
-      psbOptions.layers = true;
-      psbOptions.alphaChannels = true;
-      psbOptions.spotColors = true;
-      psbOptions.embedColorProfile = true;
-
-      doc.saveAs(new File(psbPath), psbOptions, false);
+      // ExtendScript has no LargeDocumentFormatSaveOptions class (calling
+      // `new LargeDocumentFormatSaveOptions()` is what threw "does not have a
+      // constructor"), so PSB is saved through the Action Manager instead:
+      // 'Pht8' is Photoshop's Large Document Format.
+      var psbDesc = new ActionDescriptor();
+      var psbFmt = new ActionDescriptor();
+      psbFmt.putBoolean(stringIDToTypeID('maximizeCompatibility'), true);
+      psbDesc.putObject(charIDToTypeID('As  '), charIDToTypeID('Pht8'), psbFmt);
+      psbDesc.putPath(charIDToTypeID('In  '), new File(psbPath));
+      psbDesc.putBoolean(charIDToTypeID('LwCs'), true);   // keep lowercase extension
+      executeAction(charIDToTypeID('save'), psbDesc, DialogModes.NO);
       doc.close(SaveOptions.DONOTSAVECHANGES);
       doc = null;
 
+      // Only delete the old file once the .psb is really on disk
+      var newPsbFile = new File(psbPath);
+      if (!newPsbFile.exists || newPsbFile.length <= 0) {
+        throw new Error('the .psb file was not created');
+      }
       var oldPsdFile = new File(FILE_PATH);
       if (psbPath !== FILE_PATH && oldPsdFile.exists) {
         oldPsdFile.remove();
