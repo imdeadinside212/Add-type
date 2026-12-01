@@ -186,7 +186,7 @@ except ImportError:
     apply_update = None
 
 # Nho tang so nay moi lan ban tag + push ban moi (vd tag v1.0.1 -> "1.0.1")
-APP_VERSION = "1.1.10"
+APP_VERSION = "1.1.11"
 
 
 IMAGE_EXTENSIONS = (".psd", ".psb", ".tif", ".tiff")
@@ -336,6 +336,36 @@ def setup_style(root):
               fieldbackground=[("disabled", COLORS["bg"])],
               foreground=[("disabled", COLORS["text_muted"])])
 
+    # Dropdown: same flat white field / hairline border / blue focus ring as TEntry
+    style.configure(
+        "TCombobox", fieldbackground=COLORS["surface"], background=COLORS["surface"],
+        foreground=COLORS["text"], bordercolor=COLORS["border"],
+        lightcolor=COLORS["surface"], darkcolor=COLORS["surface"],
+        arrowcolor=COLORS["text_muted"], arrowsize=14, padding=6, relief="flat", font=base_font,
+        selectbackground=COLORS["surface"], selectforeground=COLORS["text"],
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("disabled", COLORS["bg"]), ("readonly", COLORS["surface"])],
+        background=[("disabled", COLORS["bg"]), ("active", COLORS["primary_lt"]), ("readonly", COLORS["surface"])],
+        foreground=[("disabled", COLORS["text_muted"]), ("readonly", COLORS["text"])],
+        bordercolor=[("focus", COLORS["primary"]), ("active", COLORS["primary"])],
+        arrowcolor=[("disabled", COLORS["border"]), ("active", COLORS["primary"])],
+        selectbackground=[("readonly", COLORS["surface"])],
+        selectforeground=[("readonly", COLORS["text"])],
+    )
+    # the popup list is a plain tk Listbox, so it is themed through the option db
+    try:
+        root.option_add("*TCombobox*Listbox.background", COLORS["surface"])
+        root.option_add("*TCombobox*Listbox.foreground", COLORS["text"])
+        root.option_add("*TCombobox*Listbox.selectBackground", COLORS["primary"])
+        root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        root.option_add("*TCombobox*Listbox.font", base_font)
+        root.option_add("*TCombobox*Listbox.borderWidth", 0)
+        root.option_add("*TCombobox*Listbox.relief", "flat")
+    except tk.TclError:
+        pass
+
     style.configure("TCheckbutton", background=COLORS["bg"], foreground=COLORS["text"], font=base_font)
     style.map("TCheckbutton", background=[("active", COLORS["bg"])])
     style.configure("Card.TCheckbutton", background=COLORS["surface"], foreground=COLORS["text"], font=base_font,
@@ -449,13 +479,39 @@ def read_psd_resolution(path):
 
 # key -> (label shown in the UI, Photoshop string ID, ExtendScript enum name)
 RESAMPLE_METHODS = {
-    "bilinear":        ("Bilinear",         "bilinear",        "BILINEAR"),
-    "bicubic":         ("Bicubic",          "bicubic",         "BICUBIC"),
-    "bicubicSharper":  ("Bicubic Sharper",  "bicubicSharper",  "BICUBICSHARPER"),
-    "bicubicSmoother": ("Bicubic Smoother", "bicubicSmoother", "BICUBICSMOOTHER"),
-    "nearestNeighbor": ("Nearest Neighbor", "nearestNeighbor", "NEARESTNEIGHBOR"),
+    "bilinear":        ("Bilinear",          "bilinear",             "BILINEAR"),
+    "automatic":       ("Automatic",         "automaticInterpolation", "BICUBICAUTOMATIC"),
+    "preserveDetails": ("Preserve Details",  "preserveDetailsUpscale", "PRESERVEDETAILS"),
+    "preserveDetails2":("Preserve Details 2.0", "deepUpscale",       "PRESERVEDETAILS"),
+    "bicubicSmoother": ("Bicubic Smoother",  "bicubicSmoother",      "BICUBICSMOOTHER"),
+    "bicubicSharper":  ("Bicubic Sharper",   "bicubicSharper",       "BICUBICSHARPER"),
+    "bicubic":         ("Bicubic (SG)",      "bicubic",              "BICUBIC"),   # smooth gradients
+    "nearestNeighbor": ("Nearest Neighbor",  "nearestNeighbor",      "NEARESTNEIGHBOR"),
 }
 DEFAULT_RESAMPLE = "bilinear"
+
+# Methods offered in the dropdowns (Tab 1 row + Settings resize list):
+# (key in RESAMPLE_METHODS, text shown in the dropdown). First one = default.
+RESAMPLE_CHOICES = [
+    ("bilinear",         "bilinear"),
+    ("automatic",        "Automatic"),
+    ("preserveDetails",  "Preserve Details"),
+    ("preserveDetails2", "Preserve Details 2.0"),
+    ("bicubicSmoother",  "Bicubic Smoother"),
+    ("bicubicSharper",   "Bicubic Sharper"),
+    ("bicubic",          "Bicubic (SG)"),
+    ("nearestNeighbor",  "Nearest Neighbor"),
+]
+RESAMPLE_LABEL_TO_KEY = {lbl: key for key, lbl in RESAMPLE_CHOICES}
+RESAMPLE_KEY_TO_LABEL = {key: lbl for key, lbl in RESAMPLE_CHOICES}
+
+
+def resample_key_from_label(label):
+    return RESAMPLE_LABEL_TO_KEY.get(label, DEFAULT_RESAMPLE)
+
+
+def resample_label_from_key(key):
+    return RESAMPLE_KEY_TO_LABEL.get(key, RESAMPLE_KEY_TO_LABEL[DEFAULT_RESAMPLE])
 
 DEFAULT_SETTINGS = {
     "stroke_enabled": True,       # stroke effect on the text group
@@ -3728,6 +3784,7 @@ class ChapterRow(ttk.Frame):
         self.do_resize = tk.BooleanVar(value=False)
         self.resize_width = tk.StringVar(value="")
         self.resize_dpi = tk.StringVar(value="")
+        self.resize_method = tk.StringVar(value=resample_label_from_key(DEFAULT_RESAMPLE))
         self.make_bg = tk.BooleanVar(value=True)
         self.path_text = tk.StringVar(value="")
         self.html_text = tk.StringVar(value="")
@@ -3763,7 +3820,7 @@ class ChapterRow(ttk.Frame):
         self.resize_box.pack(side='left')
         self.manual_frame = ttk.Frame(self.resize_box, style="Card.TFrame")
         self.manual_frame.pack(side='left')
-        self.resize_check = ttk.Checkbutton(self.manual_frame, text="Resize (bilinear)", variable=self.do_resize,
+        self.resize_check = ttk.Checkbutton(self.manual_frame, text="Resize", variable=self.do_resize,
                                             style="Card.TCheckbutton", command=self._toggle_resize_fields)
         self.resize_check.pack(side='left')
         ttk.Label(self.manual_frame, text="Width (px):", style="Card.TLabel").pack(side='left', padx=(15, 3))
@@ -3772,6 +3829,10 @@ class ChapterRow(ttk.Frame):
         ttk.Label(self.manual_frame, text="DPI:", style="Card.TLabel").pack(side='left', padx=(15, 3))
         self.dpi_entry = ttk.Entry(self.manual_frame, textvariable=self.resize_dpi, width=8, state='disabled')
         self.dpi_entry.pack(side='left')
+        self.method_combo = ttk.Combobox(self.manual_frame, textvariable=self.resize_method,
+                                         values=[lbl for _, lbl in RESAMPLE_CHOICES],
+                                         width=19, state='disabled')
+        self.method_combo.pack(side='left', padx=(15, 0))
         self.rule_text = tk.StringVar(value="")
         self.rule_label = ttk.Label(self.resize_box, textvariable=self.rule_text, style="Card.TLabel")
         # rule_label stays unpacked until a matching list entry is found
@@ -3812,6 +3873,7 @@ class ChapterRow(ttk.Frame):
         state = 'normal' if (self.do_resize.get() and not self.locked) else 'disabled'
         self.width_entry.config(state=state)
         self.dpi_entry.config(state=state)
+        self.method_combo.config(state='readonly' if state == 'normal' else 'disabled')
 
     def set_locked(self, locked):
         self.locked = locked
@@ -4145,6 +4207,7 @@ class PlacerTab(ttk.Frame):
                     messagebox.showerror("Invalid input",
                                          "%s: Width and DPI must be positive whole numbers." % name)
                     return
+                resize_method = resample_key_from_label(row.resize_method.get())
 
             source = row.html_path.strip()
             do_extract = bool(source)
@@ -4573,7 +4636,7 @@ def _node_to_text_and_styles(container):
     return ''.join(chars), styles
 
 
-def extract_website_boxes(path):
+def extract_website_boxes(path, meta=None):
     """
     Auto-detects which of the supported website formats this export
     uses, and returns {code: (text, styles)}.
@@ -4615,6 +4678,12 @@ def extract_website_boxes(path):
     Either way, the returned dict keys are normalized to the plain number
     string (e.g. "1"; an old-style "#B1" also becomes "1") so they line up
     with the PSD layer codes ("1_...", legacy "B1_..." also accepted).
+
+    `meta` (optional dict): if given, it is filled with
+    {code: {'y': canvas_y_or_None, 'proof': bool}} for every returned box
+    (only Format D carries a position / proof state). The checker uses it
+    to re-pair boxes whose number changed after a "Proof" (see
+    pair_renumbered_boxes()).
     """
     html = load_html_text(path)
     soup = BeautifulSoup(html, 'html.parser')
@@ -4631,7 +4700,7 @@ def extract_website_boxes(path):
     if boxes:
         return boxes
 
-    boxes = _extract_format_d(soup)
+    boxes = _extract_format_d(soup, meta)
     if boxes:
         return boxes
 
@@ -4727,7 +4796,7 @@ def _extract_format_c(soup):
     return boxes
 
 
-def _extract_format_d(soup):
+def _extract_format_d(soup, meta=None):
     """
     Handles the ".editor-box" canvas-overlay style (see FORMAT D docstring
     on extract_website_boxes). Mirrors the same box-selection logic already
@@ -4762,6 +4831,13 @@ def _extract_format_d(soup):
             continue
 
         boxes[code] = (text, styles)
+        if meta is not None:
+            m = re.search(r'translate\(\s*[-\d.]+px\s*,\s*([-\d.]+)px\s*\)',
+                          box.get('style') or '')
+            meta[code] = {
+                'y': float(m.group(1)) if m else None,
+                'proof': 'editor-box-review' in (box.get('class') or []),
+            }
     return boxes
 
 
@@ -5113,9 +5189,98 @@ def compare_formatting(web_text, web_styles, psd_text, psd_styles, ignore_case=F
     return status, mismatches, extra_in_psd
 
 
+RENUMBER_MIN_SIMILARITY = 0.30   # min text similarity to pair boxes when counts differ
+
+
+def _loose_text(text):
+    """Very forgiving form of a text (case, spacing, line breaks all
+    ignored) used ONLY to judge how alike two texts are when re-pairing
+    renumbered boxes."""
+    text, _ = _collapse_whitespace(text)
+    return text.lower()
+
+
+def pair_renumbered_boxes(website_boxes, psd_layers, smart_object_codes=None,
+                          website_positions=None, psd_positions=None):
+    """
+    Finds website boxes whose NUMBER CHANGED (typically after a "Proof":
+    "1_AVB" in the PSD became box "150" with text "ABC" on the website) and
+    pairs each one with the PSD layer that still carries the OLD number.
+
+    Only "orphans" are considered -- a website code that no PSD layer uses,
+    and a PSD code that no website box uses. Everything that already lines
+    up by number is left alone.
+
+    Orphans are put in reading order on each side (website: canvas Y of the
+    box; PSD: layer top; fallback: DOM order / numeric code) and then:
+      - same number of orphans on both sides -> paired 1:1 in that order;
+      - otherwise -> best order-preserving pairing by text similarity
+        (pairs below RENUMBER_MIN_SIMILARITY are not made), so a box that
+        is genuinely missing on one side does not shift the others.
+
+    Returns {website_code: psd_code}.
+    """
+    smart_object_codes = smart_object_codes or set()
+    website_positions = website_positions or {}
+    psd_positions = psd_positions or {}
+
+    psd_all = set(psd_layers) | set(smart_object_codes)
+    web_orph = [c for c in website_boxes if c not in psd_all]
+    psd_orph = [c for c in psd_all if c not in website_boxes]
+    if not web_orph or not psd_orph:
+        return {}
+
+    # reading order -- website: Y if every orphan has one, else DOM order
+    if all(c in website_positions for c in web_orph):
+        web_orph.sort(key=lambda c: website_positions[c])
+    psd_orph.sort(key=lambda c: (0, psd_positions[c]) if c in psd_positions
+                  else (1, int(re.sub(r'\D', '', c) or 0)))
+
+    if len(web_orph) == len(psd_orph):
+        return dict(zip(web_orph, psd_orph))
+
+    n, m = len(web_orph), len(psd_orph)
+    web_txt = [_loose_text(website_boxes[c][0]) for c in web_orph]
+    psd_txt = [(_loose_text(psd_layers[c][0]) if c in psd_layers else None) for c in psd_orph]
+
+    def _sim(i, j):
+        a, b = web_txt[i], psd_txt[j]
+        if b is None or not a or not b:
+            return 0.0
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        if sm.real_quick_ratio() < RENUMBER_MIN_SIMILARITY or \
+           sm.quick_ratio() < RENUMBER_MIN_SIMILARITY:
+            return 0.0
+        return sm.ratio()
+
+    sim = [[_sim(i, j) for j in range(m)] for i in range(n)]
+    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            best = max(dp[i - 1][j], dp[i][j - 1])
+            s = sim[i - 1][j - 1]
+            if s >= RENUMBER_MIN_SIMILARITY:
+                best = max(best, dp[i - 1][j - 1] + s)
+            dp[i][j] = best
+
+    result = {}
+    i, j = n, m
+    while i > 0 and j > 0:
+        s = sim[i - 1][j - 1]
+        if s >= RENUMBER_MIN_SIMILARITY and abs(dp[i][j] - (dp[i - 1][j - 1] + s)) < 1e-9:
+            result[web_orph[i - 1]] = psd_orph[j - 1]
+            i, j = i - 1, j - 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    return result
+
+
 def compare(website_boxes, psd_layers, website_sources=None, psd_sources=None,
             smart_object_codes=None, ignore_case=False, ignore_whitespace=False,
-            ignore_linebreaks=False, check_bold_italic=False, check_superscript=False):
+            ignore_linebreaks=False, check_bold_italic=False, check_superscript=False,
+            website_positions=None, psd_positions=None):
     """
     website_boxes / psd_layers: {code: (text, styles)}
     website_sources / psd_sources: {code: source filename}, optional
@@ -5124,6 +5289,10 @@ def compare(website_boxes, psd_layers, website_sources=None, psd_sources=None,
         'CONVERTED' instead of 'MISSING_IN_PSD'.
     check_bold_italic / check_superscript: which formatting attribute(s)
         to compare; if both are False formatting isn't checked at all.
+    website_positions / psd_positions: {code: y}, optional -- reading order
+        used to re-pair boxes that were renumbered by a "Proof" (the PSD
+        layer keeps the old number, e.g. "1_AVB", while the website box now
+        has a new one, e.g. "150" / "ABC"). See pair_renumbered_boxes().
     Returns a list of row dicts.
     """
     website_sources = website_sources or {}
@@ -5131,24 +5300,40 @@ def compare(website_boxes, psd_layers, website_sources=None, psd_sources=None,
     smart_object_codes = smart_object_codes or set()
     check_formatting = check_bold_italic or check_superscript
 
-    rows = []
-    all_codes = sorted(
-        set(website_boxes) | set(psd_layers) | set(smart_object_codes),
-        key=lambda c: int(re.sub(r'\D', '', c) or 0)
-    )
+    def _num(c):
+        return int(re.sub(r'\D', '', c) or 0)
 
-    for code in all_codes:
-        web = website_boxes.get(code)
-        psd = psd_layers.get(code)
+    # website code -> PSD code, for boxes renumbered after proof
+    renumbered = pair_renumbered_boxes(
+        website_boxes, psd_layers, smart_object_codes,
+        website_positions=website_positions, psd_positions=psd_positions)
+    renumbered_psd = set(renumbered.values())
+
+    # (sort number, website code or None, PSD code or None)
+    items = []
+    for code in set(website_boxes) | set(psd_layers) | set(smart_object_codes):
+        if code in renumbered or code in renumbered_psd:
+            continue
+        items.append((_num(code), code, code))
+    for web_code, psd_code in renumbered.items():
+        # sits where the PSD layer (old number) lives, not at the new number
+        items.append((_num(psd_code), web_code, psd_code))
+    items.sort(key=lambda it: (it[0], it[1] != it[2]))
+
+    rows = []
+    for _, web_code, psd_code in items:
+        web = website_boxes.get(web_code)
+        psd = psd_layers.get(psd_code)
         note = ''
+        is_renumbered = web_code != psd_code
 
         if web is None:
             status = 'MISSING_ON_WEBSITE'
         elif psd is None:
-            if code in smart_object_codes:
+            if psd_code in smart_object_codes:
                 status = 'CONVERTED'
                 note = ("Converted to a Smart Object in Photoshop -- its text "
-                         "couldn't be read automatically. Please check it manually.")
+                        "couldn't be read automatically. Please check it manually.")
             else:
                 status = 'MISSING_IN_PSD'
         else:
@@ -5157,6 +5342,11 @@ def compare(website_boxes, psd_layers, website_sources=None, psd_sources=None,
             a = normalize_text(web_text, ignore_case, ignore_whitespace, ignore_linebreaks)
             b = normalize_text(psd_text, ignore_case, ignore_whitespace, ignore_linebreaks)
             status = 'MATCH' if a == b else 'MISMATCH'
+
+        if is_renumbered:
+            renum_note = (f"Renumbered after proof: website #{web_code} checked against "
+                          f"PSD layer {psd_code}_ (old number).")
+            note = f"{renum_note} {note}".strip()
 
         format_status = 'N/A'
         format_status_display = 'N/A'
@@ -5187,16 +5377,16 @@ def compare(website_boxes, psd_layers, website_sources=None, psd_sources=None,
                 format_status_display = format_status
 
         rows.append({
-            'code': code,
+            'code': f"{web_code} / {psd_code}" if is_renumbered else psd_code or web_code,
             'status': status,
             'format_status': format_status,
             'format_status_display': format_status_display,
             'format_details': format_details,
-            'details': note or format_details,
+            'details': ' '.join(x for x in (note, format_details) if x),
             'website_text': web[0] if web else '',
             'psd_text': psd[0] if psd else '',
-            'website_file': website_sources.get(code, ''),
-            'psd_file': psd_sources.get(code, ''),
+            'website_file': website_sources.get(web_code, ''),
+            'psd_file': psd_sources.get(psd_code, ''),
         })
 
     return rows
@@ -5676,11 +5866,17 @@ class CheckerTab(ttk.Frame):
         try:
             website_boxes = {}
             website_sources = {}
-            for f in self._html_files:
-                for code, val in extract_website_boxes(f).items():
+            website_positions = {}
+            for file_idx, f in enumerate(self._html_files):
+                web_meta = {}
+                for code, val in extract_website_boxes(f, web_meta).items():
                     if code not in website_boxes:
                         website_boxes[code] = val
                         website_sources[code] = f.name
+                        y = (web_meta.get(code) or {}).get('y')
+                        if y is not None:
+                            # file index keeps later files after earlier ones
+                            website_positions[code] = file_idx * 1e9 + y
 
             psd_layers = {}
             psd_sources = {}
@@ -5713,7 +5909,12 @@ class CheckerTab(ttk.Frame):
                 running_offset += file_max_bottom + 1
 
             compare_fn = compare_by_position if self.match_by_position.get() else compare
-            extra_kwargs = {'psd_positions': psd_positions} if self.match_by_position.get() else {}
+            if self.match_by_position.get():
+                extra_kwargs = {'psd_positions': psd_positions}
+            else:
+                # lets compare() re-pair boxes renumbered by a "Proof"
+                extra_kwargs = {'psd_positions': psd_positions,
+                                'website_positions': website_positions}
             rows = compare_fn(
                 website_boxes, psd_layers,
                 website_sources=website_sources,
@@ -5791,14 +5992,14 @@ class CheckerTab(ttk.Frame):
 
 class SettingsDialog(tk.Toplevel):
     """Settings: group stroke, keep/delete textboxes.json, and the
-    per-series resize list (ID, title name, width, DPI -- always bilinear)."""
+    per-series resize list (ID, title name, width, DPI, method)."""
 
     def __init__(self, parent, on_saved=None):
         super().__init__(parent)
         self.title("Settings")
         self.configure(bg=COLORS["surface"])
         self.transient(parent)
-        self.minsize(640, 620)
+        self.minsize(760, 620)
         self.on_saved = on_saved
         self.rules = [dict(r) for r in SETTINGS.get("resize_rules", [])]
 
@@ -5810,6 +6011,7 @@ class SettingsDialog(tk.Toplevel):
         self.var_title = tk.StringVar()
         self.var_w = tk.StringVar()
         self.var_dpi = tk.StringVar()
+        self.var_method = tk.StringVar(value=resample_label_from_key(DEFAULT_RESAMPLE))
 
         # footer first, so it never gets pushed out when the window shrinks
         footer = ttk.Frame(self, style="Card.TFrame", padding=(16, 8, 16, 14))
@@ -5852,21 +6054,24 @@ class SettingsDialog(tk.Toplevel):
 
         form = ttk.Frame(box, style="Card.TFrame")
         form.pack(side='bottom', fill='x', pady=(10, 0))
-        for col, lbl in enumerate(("ID", "Title name", "Width (px)", "DPI")):
+        for col, lbl in enumerate(("ID", "Title name", "Width (px)", "DPI", "Method")):
             ttk.Label(form, text=lbl, style="Card.TLabel").grid(
                 row=0, column=col, sticky='w', padx=(0 if col == 0 else 8, 0))
         ttk.Entry(form, textvariable=self.var_id, width=7).grid(row=1, column=0, sticky='we')
         ttk.Entry(form, textvariable=self.var_title).grid(row=1, column=1, sticky='we', padx=(8, 0))
         ttk.Entry(form, textvariable=self.var_w, width=9).grid(row=1, column=2, sticky='we', padx=(8, 0))
         ttk.Entry(form, textvariable=self.var_dpi, width=7).grid(row=1, column=3, sticky='we', padx=(8, 0))
+        ttk.Combobox(form, textvariable=self.var_method, values=[lbl for _, lbl in RESAMPLE_CHOICES],
+                     width=19, state='readonly').grid(row=1, column=4, sticky='we', padx=(8, 0))
         form.columnconfigure(1, weight=1)
 
         tree_wrap = ttk.Frame(box, style="Card.TFrame")
         tree_wrap.pack(side='top', fill='both', expand=True)
-        cols = ("id", "title", "width", "dpi")
+        cols = ("id", "title", "width", "dpi", "method")
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=10, selectmode="browse")
-        for c, head, w, anchor in (("id", "ID", 60, "w"), ("title", "Title name", 340, "w"),
-                                   ("width", "Width (px)", 90, "e"), ("dpi", "DPI", 60, "e")):
+        for c, head, w, anchor in (("id", "ID", 60, "w"), ("title", "Title name", 300, "w"),
+                                   ("width", "Width (px)", 90, "e"), ("dpi", "DPI", 60, "e"),
+                                   ("method", "Method", 150, "e")):
             self.tree.heading(c, text=head)
             self.tree.column(c, width=w, anchor=anchor, stretch=(c == "title"))
         sb = ttk.Scrollbar(tree_wrap, orient='vertical', command=self.tree.yview)
@@ -5889,7 +6094,8 @@ class SettingsDialog(tk.Toplevel):
     def _refresh_tree(self, select=None):
         self.tree.delete(*self.tree.get_children())
         for i, r in enumerate(self.rules):
-            self.tree.insert("", "end", iid=str(i), values=(r["id"], r["title"], r["width"], r["dpi"]))
+            self.tree.insert("", "end", iid=str(i), values=(r["id"], r["title"], r["width"], r["dpi"],
+                                                                 resample_label_from_key(r.get("method"))))
         if select is not None and 0 <= select < len(self.rules):
             self.tree.selection_set(str(select))
             self.tree.see(str(select))
@@ -5907,6 +6113,7 @@ class SettingsDialog(tk.Toplevel):
         self.var_title.set(r["title"])
         self.var_w.set(str(r["width"]))
         self.var_dpi.set(str(r["dpi"]))
+        self.var_method.set(resample_label_from_key(r.get("method")))
 
     def _read_form(self):
         title = self.var_title.get().strip()
@@ -5920,7 +6127,7 @@ class SettingsDialog(tk.Toplevel):
         except ValueError:
             messagebox.showerror("Invalid input", "Width and DPI must be positive whole numbers.", parent=self)
             return None
-        return {"id": self.var_id.get().strip(), "title": title, "method": DEFAULT_RESAMPLE,
+        return {"id": self.var_id.get().strip(), "title": title, "method": resample_key_from_label(self.var_method.get()),
                 "width": width, "dpi": dpi}
 
     def _dup_index(self, title, ignore=None):
@@ -5967,6 +6174,7 @@ class SettingsDialog(tk.Toplevel):
         self._refresh_tree(select=min(i, len(self.rules) - 1))
         for v in (self.var_id, self.var_title, self.var_w, self.var_dpi):
             v.set("")
+        self.var_method.set(resample_label_from_key(DEFAULT_RESAMPLE))
 
     # ── save ─────────────────────────────────────────────────────
     def _save(self):
