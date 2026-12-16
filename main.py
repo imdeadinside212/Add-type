@@ -16,8 +16,11 @@ Two tools, one window, one .exe -- switch between them with tabs at the top:
       (hidden when the series title is found in the Settings resize list --
        the list's width/DPI/method are shown instead and applied automatically;
        files that already match are not resized)
-  [x] Make folder BG   (checked by default; unchecked = no locked BG group,
+  [ ] Make folder BG   (unchecked by default; unchecked = no locked BG group,
                         and every group in the file is collapsed instead)
+  [ Select files... ]  (optional: add text to only some of the files in the folder;
+                        text boxes are still placed by their position on the page,
+                        so only the boxes that belong to the chosen files are added)
 
   [ Run ]  [ Show details ]
 
@@ -3789,12 +3792,13 @@ class ChapterRow(ttk.Frame):
         self.multiple_html = False
         self.rule = None           # matching resize-list entry (None -> manual fields)
         self.page_title = ""
+        self.selected_paths = None  # None -> all files; else set of normalized paths
 
         self.do_resize = tk.BooleanVar(value=False)
         self.resize_width = tk.StringVar(value="")
         self.resize_dpi = tk.StringVar(value="")
         self.resize_method = tk.StringVar(value=resample_label_from_key(DEFAULT_RESAMPLE))
-        self.make_bg = tk.BooleanVar(value=True)
+        self.make_bg = tk.BooleanVar(value=False)
         self.path_text = tk.StringVar(value="")
         self.html_text = tk.StringVar(value="")
 
@@ -3849,6 +3853,20 @@ class ChapterRow(ttk.Frame):
                                         style="Card.TCheckbutton")
         self.bg_check.pack(side='left', padx=(40, 0))
 
+        # Optional: pick only some of the folder's files (small button under the resize field)
+        sel_row = ttk.Frame(self, style="Card.TFrame")
+        sel_row.pack(fill='x', pady=(6, 0))
+        self.select_btn = ttk.Button(sel_row, text="Select files...", command=self.choose_files,
+                                     state='disabled')
+        self.select_btn.pack(side='left')
+        self.select_text = tk.StringVar(value="")
+        self.select_label = ttk.Label(sel_row, textvariable=self.select_text, style="CardMuted.TLabel")
+        self.select_label.pack(side='left', padx=(10, 0))
+        self.clear_label = ttk.Label(sel_row, text="delete", style="CardMuted.TLabel",
+                                     cursor="hand2")
+        self.clear_label.bind("<Button-1>", lambda e: self.clear_file_selection())
+        # clear_label stays unpacked until a selection exists
+
         # hairline separator under every chapter
         self.sep = tk.Frame(self, height=1, bg=COLORS["border"])
         self.sep.pack(fill='x', pady=(12, 0))
@@ -3890,6 +3908,7 @@ class ChapterRow(ttk.Frame):
         for w in self._interactive:
             w.state(st)
         self._toggle_resize_fields()
+        self._refresh_select_ui()
         if self.trash is not None:
             self.trash.config(cursor="arrow" if locked else "hand2")
 
@@ -3941,6 +3960,66 @@ class ChapterRow(ttk.Frame):
             self.html_label.config(foreground="#D64545")
 
     # ── folder / file selection ──────────────────────────────────
+    @staticmethod
+    def _norm(path):
+        return os.path.normcase(os.path.normpath(path))
+
+    def _refresh_select_ui(self):
+        has_files = bool(self.files_info)
+        self.select_btn.state(['!disabled'] if (has_files and not self.locked) else ['disabled'])
+        total = len(self.files_info or [])
+        if self.selected_paths is not None and has_files:
+            self.select_text.set("Only add %d/%d file -" % (len(self.selected_paths), total))
+            if not self.clear_label.winfo_ismapped():
+                self.clear_label.pack(side='left', padx=(4, 0))
+            self.clear_label.config(cursor="arrow" if self.locked else "hand2")
+        else:
+            self.select_text.set("")
+            self.clear_label.pack_forget()
+
+    def selected_indices(self):
+        """Indices (into files_info) to process, or None for every file."""
+        if self.selected_paths is None or not self.files_info:
+            return None
+        return [i for i, f in enumerate(self.files_info)
+                if self._norm(f["path"]) in self.selected_paths]
+
+    def clear_file_selection(self):
+        if self.locked:
+            return
+        self.selected_paths = None
+        self._refresh_select_ui()
+        self.owner.log_lines(["Using all files in the folder."])
+
+    def choose_files(self):
+        if self.locked or not self.files_info:
+            return
+        paths = filedialog.askopenfilenames(
+            title="Select the file(s) to add text to",
+            initialdir=self.folder,
+            filetypes=[("PSD / PSB / TIFF files", " ".join("*" + e for e in IMAGE_EXTENSIONS)),
+                       ("All files", "*.*")]
+        )
+        if not paths:
+            return
+        known = {self._norm(f["path"]) for f in self.files_info}
+        chosen = {self._norm(p) for p in paths}
+        valid = chosen & known
+        ignored = len(chosen) - len(valid)
+        if not valid:
+            messagebox.showwarning("Select files",
+                                   "None of the selected files are in the chosen folder's file list.")
+            return
+        # Selecting every file is the same as no selection
+        self.selected_paths = None if len(valid) == len(known) else valid
+        self._refresh_select_ui()
+        names = [f["name"] for f in self.files_info if self._norm(f["path"]) in valid]
+        lines = ["Selected %d of %d file(s): %s" % (len(names), len(self.files_info), ", ".join(names))]
+        if ignored:
+            lines.append("  (%d selected file(s) were not part of this folder's list and were ignored)" % ignored)
+        self.owner.log_lines(lines)
+        self.owner.refresh_summary()
+
     def choose_html_file(self):
         if self.locked or not self.folder:
             return
@@ -3979,6 +4058,8 @@ class ChapterRow(ttk.Frame):
         self.folder = folder
         self.path_text.set(short_path(folder))
         self.files_info = files_info
+        self.selected_paths = None   # new folder -> back to "all files"
+        self._refresh_select_ui()
         self.json_path = json_path
         self.data = None
         self.html_path = html_path or ""
@@ -4176,8 +4257,10 @@ class PlacerTab(ttk.Frame):
         if len(self.rows) == 1:
             r = self.rows[0]
             if r.files_info:
-                self._status("%d file(s) found.%s" % (
+                sel = r.selected_indices()
+                self._status("%d file(s) found%s.%s" % (
                     len(r.files_info),
+                    (", %d selected" % len(sel)) if sel is not None else "",
                     "  JSON: %s" % os.path.basename(r.json_path) if r.json_path else "  No JSON yet"
                 ))
             else:
@@ -4240,6 +4323,7 @@ class PlacerTab(ttk.Frame):
                 "resize_width": resize_width, "resize_dpi": resize_dpi,
                 "resize_method": resize_method,
                 "make_bg": row.make_bg.get(),
+                "selected": row.selected_indices(),   # None -> all files
             })
 
         if sync_playwright is None and any(j["do_extract"] for j in jobs):
@@ -4254,7 +4338,10 @@ class PlacerTab(ttk.Frame):
         confirm_lines = []
         for j in jobs:
             what = "extract %s, " % os.path.basename(j["source"]) if j["do_extract"] else "use existing textboxes.json, "
-            what += "%d file(s)" % len(j["files_info"])
+            if j["selected"] is not None:
+                what += "%d of %d file(s) (selected only)" % (len(j["selected"]), len(j["files_info"]))
+            else:
+                what += "%d file(s)" % len(j["files_info"])
             if j["resize_width"]:
                 need = sum(1 for f in j["files_info"]
                            if not file_matches_resize(f, j["resize_width"], j["resize_dpi"]))
@@ -4332,6 +4419,12 @@ class PlacerTab(ttk.Frame):
                 resize_dpi = job["resize_dpi"]
                 resize_method = job["resize_method"]
                 n_files = len(files_info)
+                # Files that actually get text (None -> every file). The plan below is
+                # still built from ALL files so each box lands by its real position on
+                # the page; unselected files are simply skipped when placing.
+                sel_idx = job.get("selected")
+                run_idx = list(range(n_files)) if sel_idx is None else list(sel_idx)
+                n_run = len(run_idx)
                 prefix = (name + ". ") if multi else ""
 
                 self.after(0, lambda n=name, f=job["folder"]: self._log("\n=== %s: %s ===" % (n, f)))
@@ -4395,9 +4488,14 @@ class PlacerTab(ttk.Frame):
                                not file_matches_resize(f, resize_width, resize_dpi)
                                for f in files_info]
                 resolved_dims = compute_resolved_dims(files_info, resize_width)
-                total_boxes = sum(len(b) for b in per_file_boxes)
+                total_boxes = sum(len(per_file_boxes[i]) for i in run_idx)
                 self.after(0, lambda: self._log("=== Plan ==="))
                 for i, f in enumerate(files_info):
+                    if i not in run_idx:
+                        n = len(per_file_boxes[i])
+                        self.after(0, lambda f=f, n=n: self._log(
+                            "  %-40s -> not selected (%d box(es) on it will NOT be added)" % (f["name"], n)))
+                        continue
                     dim = resolved_dims[i]
                     if file_resize[i]:
                         note = " (resized to %dx%d)" % (dim["w"], dim["h"])
@@ -4407,7 +4505,7 @@ class PlacerTab(ttk.Frame):
                         note = ""
                     n = len(per_file_boxes[i])
                     self.after(0, lambda f=f, n=n, note=note: self._log("  %-40s -> %d text box(es)%s" % (f["name"], n, note)))
-                self.after(0, lambda t=total_boxes, c=n_files: self._log("Total: %d text box(es) across %d file(s).\n" % (t, c)))
+                self.after(0, lambda t=total_boxes, c=n_run: self._log("Total: %d text box(es) across %d file(s).\n" % (t, c)))
 
                 # ── Step 3: connect to Photoshop (once, reused for all chapters) ──
                 if ps_app is None:
@@ -4428,13 +4526,14 @@ class PlacerTab(ttk.Frame):
                     self.after(0, lambda: self._log("Connected."))
 
                 # ── Step 4: resize + place text for each file of this chapter ──
-                self.after(0, lambda p=prefix, c=n_files: self._status("%sWorked %02d/%02d files" % (p, 0, c)))
+                self.after(0, lambda p=prefix, c=n_run: self._status("%sWorked %02d/%02d files" % (p, 0, c)))
                 chapter_ok = 0
-                for i, f in enumerate(files_info):
+                for k, i in enumerate(run_idx):
+                    f = files_info[i]
                     if self._stop_event.is_set():
                         stopped_early = True
-                        self.after(0, lambda i=i, c=n_files: self._log(
-                            "\nStopped: %d/%d file(s) of this chapter were not processed." % (c - i, c)))
+                        self.after(0, lambda k=k, c=n_run: self._log(
+                            "\nStopped: %d/%d file(s) of this chapter were not processed." % (c - k, c)))
                         break
 
                     box_list = per_file_boxes[i]
@@ -4446,12 +4545,12 @@ class PlacerTab(ttk.Frame):
                         result = {"ok": 0, "total": len(box_list), "errors": [str(e)]}
 
                     chapter_ok += result["ok"]
-                    msg = "[%d/%d] %s: %d/%d placed" % (i + 1, n_files, f["name"], result["ok"], result["total"])
+                    msg = "[%d/%d] %s: %d/%d placed" % (k + 1, n_run, f["name"], result["ok"], result["total"])
                     self.after(0, lambda m=msg: self._log(m))
                     for err in result.get("errors", []):
                         pfx = "    - " if err.startswith("NOTE:") else "    ! "
                         self.after(0, lambda e=err, p=pfx: self._log(p + e))
-                    self.after(0, lambda p=prefix, d=i + 1, c=n_files: self._status("%sWorked %02d/%02d files" % (p, d, c)))
+                    self.after(0, lambda p=prefix, d=k + 1, c=n_run: self._status("%sWorked %02d/%02d files" % (p, d, c)))
 
                 if (not SETTINGS.get("keep_json", True)) and not stopped_early and json_path:
                     try:
@@ -4464,7 +4563,7 @@ class PlacerTab(ttk.Frame):
 
                 grand_ok += chapter_ok
                 grand_total += total_boxes
-                grand_files += n_files
+                grand_files += n_run
                 self.after(0, lambda n=name, ok=chapter_ok, t=total_boxes: self._log(
                     "%s done: %d/%d text boxes placed." % (n, ok, t)))
                 if stopped_early:
@@ -4648,7 +4747,8 @@ def _node_to_text_and_styles(container):
 def extract_website_boxes(path, meta=None):
     """
     Auto-detects which of the supported website formats this export
-    uses, and returns {code: (text, styles)}.
+    uses (the one that yields the most boxes), and returns
+    {code: (text, styles)}.
 
     FORMAT A ("panel" review sidebar):
         <article class="panel__body__list__item__inner">
@@ -4697,21 +4797,28 @@ def extract_website_boxes(path, meta=None):
     html = load_html_text(path)
     soup = BeautifulSoup(html, 'html.parser')
 
-    boxes = _extract_format_a(soup)
-    if boxes:
-        return boxes
+    # Try EVERY format and keep the one that finds the most boxes. (Taking the
+    # first format that found anything was a bug: a page can contain a small
+    # review side-panel list -- Format A, e.g. only 19 items rendered -- next
+    # to the full set of canvas boxes -- Format D, e.g. 144 -- and the tool
+    # would stop at the 19 and report the other 125 as "missing on website".)
+    # On a tie the earlier format in this order wins, as before.
+    d_meta = {}
+    candidates = [
+        ('A', _extract_format_a(soup)),
+        ('B', _extract_format_b(soup)),
+        ('C', _extract_format_c(soup)),
+        ('D', _extract_format_d(soup, d_meta)),
+    ]
+    best_name, best = None, {}
+    for name, found in candidates:
+        if len(found) > len(best):
+            best_name, best = name, found
 
-    boxes = _extract_format_b(soup)
-    if boxes:
-        return boxes
-
-    boxes = _extract_format_c(soup)
-    if boxes:
-        return boxes
-
-    boxes = _extract_format_d(soup, meta)
-    if boxes:
-        return boxes
+    if best:
+        if meta is not None and best_name == 'D':
+            meta.update(d_meta)
+        return best
 
     raise ValueError(
         f"Could not find any recognizable translation boxes in {path}.\n"
@@ -5386,6 +5493,7 @@ def compare(website_boxes, psd_layers, website_sources=None, psd_sources=None,
                 format_status_display = format_status
 
         rows.append({
+            'web_code': web_code if web is not None else '',
             'code': f"{web_code} / {psd_code}" if is_renumbered else psd_code or web_code,
             'status': status,
             'format_status': format_status,
@@ -5643,6 +5751,7 @@ def compare_by_position(website_boxes, psd_layers, website_sources=None, psd_sou
                 format_status_display = format_status
 
         rows.append({
+            'web_code': (web_code or '') if web is not None else '',
             'code': pair_label,
             'status': status,
             'format_status': format_status,
@@ -5656,6 +5765,40 @@ def compare_by_position(website_boxes, psd_layers, website_sources=None, psd_sou
         })
 
     return rows
+
+
+def apply_website_removals(website_boxes, website_sources, website_positions, removed):
+    """
+    Drops website boxes the user marked as "extra" (the website inserted a
+    brand-new box, which pushed every later number up by one) and closes the
+    gap: every remaining box whose number is higher than a removed one is
+    shifted DOWN by one for each removed box below it.
+
+        56 ABC | 57 NEW | 58 XYZ | 59 JQK   -- remove 57 -->
+        56 ABC | 57 XYZ | 58 JQK
+
+    `removed` holds ORIGINAL website codes. Returns
+    (boxes, sources, positions, new_code -> original_code).
+    """
+    removed_nums = sorted(int(c) for c in removed if re.fullmatch(r'\d+', str(c)))
+    new_boxes, new_sources, new_positions, new_to_orig = {}, {}, {}, {}
+    for code, val in website_boxes.items():
+        if code in removed:
+            continue
+        new_code = code
+        if re.fullmatch(r'\d+', code):
+            n = int(code)
+            shift = sum(1 for r in removed_nums if r < n)
+            new_code = str(n - shift)
+        if new_code in new_boxes:      # safety: never silently overwrite
+            new_code = code
+        new_boxes[new_code] = val
+        new_to_orig[new_code] = code
+        if code in website_sources:
+            new_sources[new_code] = website_sources[code]
+        if code in website_positions:
+            new_positions[new_code] = website_positions[code]
+    return new_boxes, new_sources, new_positions, new_to_orig
 
 
 def checker_scan_folder(folder):
@@ -5699,6 +5842,10 @@ class CheckerTab(ttk.Frame):
         self.check_superscript = tk.BooleanVar(value=False)
         self.match_by_position = tk.BooleanVar(value=False)
         self.rows = []
+        self._cache = None          # extracted website/PSD data, so removals re-compare instantly
+        self._removed_web = set()   # ORIGINAL website codes the user removed as "extra"
+        self._web_orig = {}         # (shifted) website code -> original website code
+        self._item_rows = {}        # treeview item id -> row dict
         self._html_files = []
         self._psd_files = []
         self._status_items = {}   # status -> [treeview item ids], for jump-to-next
@@ -5761,6 +5908,12 @@ class CheckerTab(ttk.Frame):
         self.run_btn.pack(side='left')
         self.save_btn = ttk.Button(btns, text="Save CSV Report...", command=self.save_csv, state='disabled')
         self.save_btn.pack(side='left', padx=10)
+        self.remove_btn = ttk.Button(btns, text="Remove extra website box", command=self.remove_selected,
+                                      state='disabled')
+        self.remove_btn.pack(side='left')
+        self.restore_btn = ttk.Button(btns, text="Restore removed", command=self.restore_removed,
+                                       state='disabled')
+        self.restore_btn.pack(side='left', padx=10)
 
         self.summary = ttk.Label(
             self, text="", style="CardMuted.TLabel", padding=(14, 0)
@@ -5813,6 +5966,24 @@ class CheckerTab(ttk.Frame):
         for status, color in CHECKER_ROW_COLORS.items():
             self.tree.tag_configure(status, background=color)
 
+        # right-click / Delete key = remove the selected row's website box
+        self.menu = tk.Menu(self, tearoff=0)
+        self.menu.add_command(label="Remove this box from the website side (extra box)",
+                              command=self.remove_selected)
+        self.menu.add_command(label="Restore all removed boxes", command=self.restore_removed)
+        self.tree.bind('<Button-3>', self._on_right_click)
+        self.tree.bind('<Button-2>', self._on_right_click)
+        self.tree.bind('<Delete>', lambda e: self.remove_selected())
+
+    def _on_right_click(self, event):
+        item = self.tree.identify_row(event.y)
+        if item and item not in self.tree.selection():
+            self.tree.selection_set(item)
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
+
     def restyle(self):
         for key, chip in self.chip_labels.items():
             chip.config(background=CHECKER_ROW_COLORS[key], foreground=COLORS["text"])
@@ -5839,6 +6010,8 @@ class CheckerTab(ttk.Frame):
         if not folder:
             return
         self.folder.set(folder)
+        self._removed_web = set()
+        self._cache = None
         html_files, psd_files = checker_scan_folder(folder)
         if not html_files:
             messagebox.showwarning("No website file found",
@@ -5917,25 +6090,13 @@ class CheckerTab(ttk.Frame):
                             file_max_bottom = max(file_max_bottom, tops[code])
                 running_offset += file_max_bottom + 1
 
-            compare_fn = compare_by_position if self.match_by_position.get() else compare
-            if self.match_by_position.get():
-                extra_kwargs = {'psd_positions': psd_positions}
-            else:
-                # lets compare() re-pair boxes renumbered by a "Proof"
-                extra_kwargs = {'psd_positions': psd_positions,
-                                'website_positions': website_positions}
-            rows = compare_fn(
-                website_boxes, psd_layers,
-                website_sources=website_sources,
-                psd_sources=psd_sources,
-                smart_object_codes=smart_object_codes,
-                ignore_case=self.ignore_case.get(),
-                ignore_whitespace=self.ignore_whitespace.get(),
-                ignore_linebreaks=self.ignore_linebreaks.get(),
-                check_bold_italic=self.check_bold_italic.get(),
-                check_superscript=self.check_superscript.get(),
-                **extra_kwargs
-            )
+            self._cache = {
+                'website_boxes': website_boxes, 'website_sources': website_sources,
+                'website_positions': website_positions, 'psd_layers': psd_layers,
+                'psd_sources': psd_sources, 'smart_object_codes': smart_object_codes,
+                'psd_positions': psd_positions,
+            }
+            rows = self._compute_rows()
         except Exception as e:
             traceback.print_exc()
             self.after(0, lambda: messagebox.showerror("Error", str(e)))
@@ -5944,8 +6105,77 @@ class CheckerTab(ttk.Frame):
 
         self.after(0, lambda: self._show_results(rows))
 
+    def _compute_rows(self):
+        """Runs the comparison on the cached extraction, with any website
+        boxes the user removed as "extra" dropped and the numbers closed up."""
+        c = self._cache
+        web_boxes, web_sources, web_positions, self._web_orig = apply_website_removals(
+            c['website_boxes'], c['website_sources'], c['website_positions'], self._removed_web)
+
+        if self.match_by_position.get():
+            compare_fn = compare_by_position
+            extra_kwargs = {'psd_positions': c['psd_positions']}
+        else:
+            # lets compare() re-pair boxes renumbered by a "Proof"
+            compare_fn = compare
+            extra_kwargs = {'psd_positions': c['psd_positions'],
+                            'website_positions': web_positions}
+        rows = compare_fn(
+            web_boxes, c['psd_layers'],
+            website_sources=web_sources,
+            psd_sources=c['psd_sources'],
+            smart_object_codes=c['smart_object_codes'],
+            ignore_case=self.ignore_case.get(),
+            ignore_whitespace=self.ignore_whitespace.get(),
+            ignore_linebreaks=self.ignore_linebreaks.get(),
+            check_bold_italic=self.check_bold_italic.get(),
+            check_superscript=self.check_superscript.get(),
+            **extra_kwargs
+        )
+        for r in rows:
+            orig = self._web_orig.get(r.get('web_code'), '')
+            r['web_orig_code'] = orig
+            if orig and orig != r.get('web_code'):
+                note = (f"Website #{orig} is shown as #{r['web_code']} "
+                        f"(renumbered after removing extra website box(es)).")
+                r['details'] = f"{note} {r.get('details', '')}".strip()
+        return rows
+
+    def remove_selected(self):
+        """Marks the selected rows' website boxes as 'extra' (added by the
+        website only) and re-compares with the numbering closed up."""
+        if not self._cache:
+            return
+        picked = set()
+        for item in self.tree.selection():
+            r = self._item_rows.get(item)
+            if r and r.get('web_orig_code'):
+                picked.add(r['web_orig_code'])
+        if not picked:
+            messagebox.showinfo("Nothing to remove",
+                                "Select a row that has a website box (Website Text is not empty) first.")
+            return
+        self._removed_web |= picked
+        try:
+            self._show_results(self._compute_rows())
+        except Exception as e:
+            traceback.print_exc()
+            messagebox.showerror("Error", str(e))
+
+    def restore_removed(self):
+        if not self._cache or not self._removed_web:
+            return
+        self._removed_web = set()
+        try:
+            self._show_results(self._compute_rows())
+        except Exception as e:
+            traceback.print_exc()
+            messagebox.showerror("Error", str(e))
+
     def _show_results(self, rows):
+        y_before = self.tree.yview()[0]
         self.rows = rows
+        self._item_rows = {}
         for item in self.tree.get_children():
             self.tree.delete(item)
 
@@ -5966,15 +6196,22 @@ class CheckerTab(ttk.Frame):
                         web_preview, psd_preview),
                 tags=(tag,)
             )
+            self._item_rows[item_id] = r
             self._status_items.setdefault(tag, []).append(item_id)
 
         for key, chip in self.chip_labels.items():
             chip.config(text=f"  {STATUS_LABELS[key]}: {counts.get(key, 0)}  ")
 
         summary_text = "  |  ".join(f"{STATUS_LABELS[k]}: {v}" for k, v in counts.items())
+        if self._removed_web:
+            removed = sorted(self._removed_web, key=lambda c: int(re.sub(r'\D', '', c) or 0))
+            summary_text += "\nRemoved extra website box(es): #" + ", #".join(removed)
         self.summary.config(text=summary_text)
         self.run_btn.config(state='normal')
         self.save_btn.config(state='normal' if rows else 'disabled')
+        self.remove_btn.config(state='normal' if rows else 'disabled')
+        self.restore_btn.config(state='normal' if self._removed_web else 'disabled')
+        self.tree.yview_moveto(y_before)
 
     def save_csv(self):
         if not self.rows:
