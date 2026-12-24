@@ -189,7 +189,7 @@ except ImportError:
     apply_update = None
 
 # Nho tang so nay moi lan ban tag + push ban moi (vd tag v1.0.1 -> "1.0.1")
-APP_VERSION = "1.1.13"
+APP_VERSION = "1.1.14"
 
 
 IMAGE_EXTENSIONS = (".psd", ".psb", ".tif", ".tiff")
@@ -658,11 +658,11 @@ def round_half_up(x):
 # Bumped every time the placement/plan logic changes -- printed at the top
 # of every run so it's easy to tell, from the log alone, whether an old
 # copy of this script is what actually ran.
-PIPELINE_BUILD = "2026-07-08.design-scale-fix"
+PIPELINE_BUILD = "2026-12-17.width-normalized-plan"
 
 
 # ══════════════════════════════════════════════════════════════════
-#  BUILD THE PER-FILE PLAN (identical logic to the CLI version)
+#  BUILD THE PER-FILE PLAN
 # ══════════════════════════════════════════════════════════════════
 
 def has_global_fields(data):
@@ -673,23 +673,78 @@ def has_global_fields(data):
     return False
 
 
-def debug_scale_info(files_info, data):
+def pick_reference_width(files_info, resize_width=None):
+    """
+    The ONE width every page/file is measured at when the web page and the
+    PSD files are lined up against each other.
+
+    The website draws every page image at the same on-screen width, so a
+    1240px-wide page and a 1280px-wide page take up different amounts of
+    "native" height for the same on-screen height. Mixing their raw pixel
+    heights (which is what the old code did) shifts everything below the odd
+    file. Measuring every page and file at one common width removes that.
+
+    With a resize target, that target width is the reference (it is the width
+    every file ends up at). Without one, the most common file width is used
+    (first one wins a tie) -- the choice only matters for how the files are
+    stacked, so any consistent width gives the same result.
+    """
+    if resize_width:
+        return float(resize_width)
+    counts = {}
+    for f in files_info:
+        counts[f["width"]] = counts.get(f["width"], 0) + 1
+    best = max(counts.values())
+    for f in files_info:
+        if counts[f["width"]] == best:
+            return float(f["width"])
+    return 1.0
+
+
+def _web_page_geometry(data, ref_w):
+    """
+    For each web page (in the JSON's order): its top (y0) and height (h) in
+    width-normalized pixels, i.e. as if the page were scaled to ref_w wide.
+    """
+    fallback_w = data.get("totalNativeWidth") or ref_w
+    geo = []
+    cum = 0.0
+    for page in data["pages"]:
+        pw = page.get("nativeWidth") or fallback_w
+        ph = page.get("nativeHeight") or 0
+        h = ph * ref_w / pw
+        geo.append({"y0": cum, "h": h})
+        cum += h
+    return geo
+
+
+def _file_heights_normalized(files_info, ref_w):
+    """Each file's height as if it were scaled to ref_w wide (what a resize
+    to ref_w would give it). Uniform per-file scaling, so ratios within a
+    file are unchanged."""
+    return [f["height"] * ref_w / f["width"] for f in files_info]
+
+
+def debug_scale_info(files_info, data, resize_width=None):
     """
     Returns the raw numbers behind the multi-file target-assignment math,
     purely for logging/diagnosis -- lets us see web_total_h, orig_total_h,
     and design_scale directly instead of only the end result.
+    All heights are width-normalized (see pick_reference_width).
     """
     n_files = len(files_info)
     n_pages = len(data["pages"])
     if n_files == n_pages:
         return None
-    web_pages = sorted(data["pages"], key=lambda p: p["nativeY0"])
-    web_total_h = max(p["nativeY0"] + p["nativeHeight"] for p in web_pages)
-    orig_total_h = sum(f["height"] for f in files_info)
+    ref_w = pick_reference_width(files_info, resize_width)
+    geo = _web_page_geometry(data, ref_w)
+    web_total_h = sum(g["h"] for g in geo)
+    orig_total_h = sum(_file_heights_normalized(files_info, ref_w))
     return {
         "web_total_h": web_total_h,
         "orig_total_h": orig_total_h,
         "design_scale": orig_total_h / web_total_h,
+        "ref_width": ref_w,
     }
 
 
@@ -697,10 +752,8 @@ def compute_resolved_dims(files_info, resize_width=None):
     """
     Predicts each file's post-resize (w, h) for DISPLAY/LOG purposes only.
     Not used for any placement math (see build_plan) -- position math is
-    scale-invariant and works entirely off each file's original dimensions,
-    so this prediction being off by a pixel or two from Photoshop's real
-    result (which can happen after many independently-rounded files) can
-    no longer throw text placement off.
+    scale-invariant, so this prediction being off by a pixel or two from
+    Photoshop's real result can't throw text placement off.
     """
     resolved_dims = []
     for f in files_info:
@@ -713,27 +766,27 @@ def compute_resolved_dims(files_info, resize_width=None):
     return resolved_dims
 
 
-def build_plan(files_info, data):
+def build_plan(files_info, data, resize_width=None):
     """
     Figures out, for every text box, which file it belongs to and its
     x/y/font ratios WITHIN that file.
 
-    Two coordinate spaces are involved: the webpage's native pixel space
-    (from the extracted JSON) and the PSD files' own pixel space -- these
-    are NOT necessarily 1:1 (a PSD's design resolution can differ from the
-    page's native capture resolution), so a conversion factor between them
-    is required. That factor -- design_scale below -- is computed ONCE
-    from each file's ORIGINAL (pre-resize) height, summed exactly (integers
-    straight from PSD/PSB headers, no rounding involved at all) against the
-    webpage's total native height. It has nothing to do with any later GUI
-    resize, so there's no drift and no per-file rounding to compound.
+    When the file count matches the web page count, each page's own ratios
+    are used as-is (they are fractions of that page, so differing widths
+    can't affect them).
 
-    Target-file assignment and each box's local x/y/font ratios are then
-    computed entirely in that original PSD pixel space. Those ratios are
-    fractions (scale-invariant): applying them to whatever a file's ACTUAL
-    current width/height is (post-resize or not -- read live inside
-    Photoshop at placement time) lands text in the same relative spot
-    regardless of what any later resize does to the file.
+    When the counts differ (partial capture, merged files, ...), boxes are
+    matched to files by position in the stacked chapter. The web stack and
+    the file stack are both measured at ONE common width (the resize width
+    if resizing, see pick_reference_width): every web page and every file is
+    scaled to that width first, so a 1240px-wide file among 1280px-wide ones
+    no longer shifts or squeezes everything around it. Each box's x ratio
+    always comes from its own page's per-page ratio, never from the width of
+    some other page.
+
+    The resulting ratios are fractions, so applying them to whatever a file's
+    actual size is at placement time (before or after a resize, read live in
+    Photoshop) lands the text in the same relative spot.
     """
     n_files = len(files_info)
     n_pages = len(data["pages"])
@@ -753,50 +806,48 @@ def build_plan(files_info, data):
                     "pageLabel": "P" + str(i + 1),
                 })
     else:
-        if not has_global_fields(data):
-            raise ValueError(
-                "File count (%d) != JSON page count (%d), and this JSON has no "
-                "xRatioGlobal/yRatioGlobal fields. Re-export textboxes.json with "
-                "the v8+ browser script." % (n_files, n_pages)
-            )
+        ref_w = pick_reference_width(files_info, resize_width)
 
-        web_pages = sorted(data["pages"], key=lambda p: p["nativeY0"])
-        web_total_h = max(p["nativeY0"] + p["nativeHeight"] for p in web_pages)
-        json_native_w = data["totalNativeWidth"]
+        # Web stack, width-normalized.
+        web_geo = _web_page_geometry(data, ref_w)
+        web_total_h = sum(g["h"] for g in web_geo)
 
-        # Exact (no rounding) conversion between web-native pixels and each
-        # file's ORIGINAL pixel space.
-        orig_total_h = sum(f["height"] for f in files_info)
+        # File stack, width-normalized (= what the files measure after a
+        # resize to ref_w).
+        file_h = _file_heights_normalized(files_info, ref_w)
+        orig_total_h = sum(file_h)
+
+        # Converts the web's scale to the files' scale (1.0 when the PSDs
+        # are the same resolution as the web images).
         design_scale = orig_total_h / web_total_h
 
-        # File boundaries in each file's ORIGINAL (pre-resize) pixel space.
-        orig_file_meta = []
-        cum_y = 0
-        for f in files_info:
-            orig_file_meta.append({"y0": cum_y, "y1": cum_y + f["height"]})
-            cum_y += f["height"]
+        file_meta = []
+        cum_y = 0.0
+        for h in file_h:
+            file_meta.append({"y0": cum_y, "y1": cum_y + h, "h": h})
+            cum_y += h
 
         for page_idx, page in enumerate(data["pages"]):
+            g = web_geo[page_idx]
             for tb in page["textBoxes"]:
-                # Box CENTER in web-native pixels (top-left + half box size).
-                abs_native_y = (tb["yRatioGlobal"] + tb.get("hRatioGlobal", 0) / 2.0) * web_total_h
-                abs_native_x = (tb["xRatioGlobal"] + tb.get("wRatioGlobal", 0) / 2.0) * json_native_w
-                abs_orig_ps_y = abs_native_y * design_scale
+                # Box CENTER as a fraction of ITS OWN page.
+                x_ratio_local = tb["xRatio"] + tb.get("wRatio", 0) / 2.0
+                y_ratio_page = tb["yRatio"] + tb.get("hRatio", 0) / 2.0
+
+                # Position in the stacked chapter, width-normalized.
+                abs_web_y = g["y0"] + y_ratio_page * g["h"]
+                abs_file_y = abs_web_y * design_scale
 
                 target_idx = n_files - 1
-                for i, m in enumerate(orig_file_meta):
-                    if m["y0"] <= abs_orig_ps_y < m["y1"]:
+                for i, m in enumerate(file_meta):
+                    if m["y0"] <= abs_file_y < m["y1"]:
                         target_idx = i
                         break
 
-                m = orig_file_meta[target_idx]
-                orig_h = m["y1"] - m["y0"]
-
-                # Scale-invariant ratios, all computed in original PSD space.
-                x_ratio_local = abs_native_x / json_native_w
-                y_ratio_local = (abs_orig_ps_y - m["y0"]) / orig_h
-                font_native_px = tb.get("fontSizeRatioGlobal", 0) * web_total_h
-                font_ratio_local = (font_native_px * design_scale) / orig_h
+                m = file_meta[target_idx]
+                y_ratio_local = (abs_file_y - m["y0"]) / m["h"]
+                font_norm_px = tb.get("fontSizeRatio", 0) * g["h"]
+                font_ratio_local = (font_norm_px * design_scale) / m["h"]
 
                 per_file_boxes[target_idx].append({
                     "tb": tb,
@@ -2278,14 +2329,14 @@ SCRIPT_MOI_JS = r"""/**
  *  assigned to page N-1, and yRatio came out > 1.0, placing text off the bottom
  *  of the Photoshop document.
  *
- *  THE FIX (v8): renderScale is now derived from EACH PAGE'S OWN <img> element
- *  using getBoundingClientRect().height / nativeHeight.  This is correct
- *  regardless of viewport size, zoom level, or container padding.
- *
- *  Additionally: the cumulative CSS Y of each page is computed from the img
- *  element's actual top offset (getBoundingClientRect().top - firstImgTop)
- *  rather than from accumulated calculated heights.  This removes all
- *  rounding drift and matches exactly where the browser places the images.
+ *  CURRENT METHOD (v14): page geometry is CALCULATED from the image column,
+ *  never measured from the <img> elements, so it does not matter whether the
+ *  pictures loaded.
+ *    renderScale = column width / page native width
+ *    page height = native height x renderScale (snapped to 1/64 px, which is
+ *                  how Chrome lays boxes out)
+ *    page top    = sum of the heights of the pages above it
+ *  Native page size comes from the "name / WxH / dpi" title on each panel.
  *
  *  Output JSON carries BOTH:
  *   • xRatio / yRatio  — fraction of THIS PAGE's native size  (AUTO / SINGLE)
@@ -2373,107 +2424,66 @@ SCRIPT_MOI_JS = r"""/**
     );
   }
 
+  // ── Image column width ───────────────────────────────────────────────
+  // The column has a fixed width ("width: 320px") and every page fills it.
+  // The inline style is read first: it is correct even for a hidden column.
+  const column = panels[0].closest('.losy-editor-viewer-layer-image');
+  const columnW = column
+    ? (parseFloat(column.style.width) || column.offsetWidth)
+    : panels[0].offsetWidth;
+  if (!columnW) {
+    console.error('❌ Could not determine the image column width.');
+    return;
+  }
+  console.log(`📏 Image column width: ${columnW}px`);
+
   const pages = [];
-  let firstImgTop = null;
-  let lastGoodScale = null;
+  const unknownSize = [];
+  let cssTop = 0;
 
   panels.forEach((panel, idx) => {
     const img = panel.querySelector('img');
-
-    // ── Native dimensions ──────────────────────────────────────────────
-    let nativeW = 690, nativeH = 1000;
-
-    // Method A: aspect-ratio inline style (most reliable)
-    if (img) {
-      const arStyle = img.style.aspectRatio || '';
-      const arMatch = arStyle.match(/(\d+)\s*\/\s*(\d+)/);
-      if (arMatch) {
-        nativeW = parseInt(arMatch[1], 10);
-        nativeH = parseInt(arMatch[2], 10);
-      }
-    }
-
-    // Method B: title attribute fallback  "IMAGE_001.jpg\n690x3000\n96dpi"
-    if (nativeW === 690 && nativeH === 1000) {
-      const titleEl = panel.hasAttribute('title') ? panel
-        : panel.closest('[title]');
-      if (titleEl) {
-        const m = titleEl.getAttribute('title').match(/(\d+)x(\d+)/);
-        if (m) { nativeW = parseInt(m[1], 10); nativeH = parseInt(m[2], 10); }
-      }
-    }
-
-    // ── Rendered dimensions from DOM ───────────────────────────────────
-    // Use the img element's bounding rect to get the EXACT rendered height.
-    // This is the only value that correctly accounts for viewport width,
-    // device pixel ratio, and any CSS applied to the image.
-    //
-    // IMPORTANT (broken/unrendered page fallback): if the image's CSS box
-    // never got a real size — most commonly because this <img> never
-    // mounted with layout at all — its bounding rect collapses to 0, which
-    // would make cssY0..cssY1 collapse to a single point. Every box that
-    // should belong to that page then fails the `cssY0 <= cssY < cssY1`
-    // test and gets pulled onto a *different* page entirely -- exactly the
-    // "boxes land outside the image" symptom. We detect that and estimate
-    // this page's height from the last successfully-measured page's scale
-    // instead, chaining its top from the previous page's bottom so the
-    // stacking order/height stays intact even though this page's own
-    // measurement is a guess.
-    //
-    // NOTE: this does NOT require the image bytes to have actually
-    // finished downloading (img.complete/naturalWidth). Sites that set an
-    // explicit `aspect-ratio` (as this one does) or fixed width/height in
-    // CSS get correctly laid out as soon as CSS applies, regardless of
-    // whether the pixel data has loaded yet -- requiring naturalWidth here
-    // would wrongly mark perfectly-positioned-but-still-downloading pages
-    // as broken (and needlessly wait on network fetches that don't matter
-    // for position extraction).
-    let renderScale, cssY0, cssY1, estimated = false;
-
-    const rect = img ? img.getBoundingClientRect() : null;
-    const loadedOk = !!(rect && rect.height > 0);
-
-    if (loadedOk) {
-      const renderedH = rect.height;
-      renderScale = renderedH / nativeH;
-      lastGoodScale = renderScale;
-
-      // Absolute top of this image relative to the first image
-      if (firstImgTop === null) firstImgTop = rect.top;
-      cssY0 = rect.top - firstImgTop;
-      cssY1 = cssY0 + renderedH;
-    } else {
-      estimated = true;
-      renderScale = lastGoodScale !== null ? lastGoodScale : (320 / nativeW);
-      cssY0 = pages.length > 0
-        ? pages[pages.length - 1].cssY1
-        : 0;
-      if (firstImgTop === null) firstImgTop = 0;
-      cssY1 = cssY0 + nativeH * renderScale;
-    }
-
-    // ── Filename ───────────────────────────────────────────────────────
     const titleEl = panel.hasAttribute('title') ? panel : panel.closest('[title]');
     const titleStr = titleEl ? titleEl.getAttribute('title') : '';
-    // title may use \r\n (Windows) or \n; strip \r
+    // title may use \r\n (Windows) or \n
     const filename = titleStr.split(/\r?\n/)[0]
       || panel.getAttribute('data-image-id')
       || `page_${idx + 1}`;
 
-    if (estimated) {
-      console.warn(`  ⚠️  Page ${idx + 1} (${filename}): image did not load/render — ` +
-        `using an ESTIMATED position. Boxes on this page may be placed slightly off. ` +
-        `This usually means the page wasn't fully scrolled through before it was saved, ` +
-        `or the image resource didn't survive the save/unpack.`);
+    // ── Native size: title, then aspect-ratio style, then the image ──────
+    // Only a whole "690x1280" line of the title counts, so a filename that
+    // happens to contain digits and an "x" is not mistaken for the size.
+    const size =
+      titleStr.match(/^\s*(\d+)\s*x\s*(\d+)\s*$/m) ||
+      (img && img.style.aspectRatio.match(/(\d+)\s*\/\s*(\d+)/)) ||
+      (img && img.naturalWidth ? [null, img.naturalWidth, img.naturalHeight] : null);
+    if (!size) {
+      unknownSize.push(filename);
+      return;
     }
+    const nativeW = Number(size[1]);
+    const nativeH = Number(size[2]);
+
+    const renderScale = columnW / nativeW;
+    const cssH = Math.floor(nativeH * columnW / nativeW * 64) / 64;
+    const cssY0 = cssTop;
+    const cssY1 = cssY0 + cssH;
+    cssTop = cssY1;
 
     pages.push({
       idx, filename, nativeW, nativeH, renderScale,
-      cssY0, cssY1, cssH: cssY1 - cssY0,
+      cssY0, cssY1, cssH,
       nativeY0: 0, // filled in below
-      estimated,
     });
   });
+
+  // A page of unknown height would shift every page below it, so stop here
+  // instead of writing a file with misplaced text.
+  if (unknownSize.length > 0) {
+    console.error(`❌ Could not read the size of ${unknownSize.length} page(s): ` +
+      `${unknownSize.slice(0, 10).join(', ')}. No textboxes.json was written.`);
+    return;
+  }
 
   // ── Assign cumulative nativeY0 for global coords ─────────────────────────
   let cumNativeY = 0;
@@ -2486,24 +2496,9 @@ SCRIPT_MOI_JS = r"""/**
     console.log(
       `  [${p.idx + 1}] ${p.filename} | ${p.nativeW}×${p.nativeH}` +
       ` | renderScale=${p.renderScale.toFixed(4)}` +
-      ` | cssY ${p.cssY0.toFixed(1)}–${p.cssY1.toFixed(1)}` +
-      (p.estimated ? '  ⚠️ ESTIMATED (image did not load)' : '')
+      ` | cssY ${p.cssY0.toFixed(1)}–${p.cssY1.toFixed(1)}`
     )
   );
-  {
-    const brokenPages = pages.filter(p => p.estimated);
-    if (brokenPages.length > 0) {
-      console.error(
-        `⚠️⚠️⚠️  ${brokenPages.length} of ${pages.length} page image(s) never loaded/rendered ` +
-        `and used ESTIMATED positions: ${brokenPages.map(p => p.filename).join(', ')}. ` +
-        `Boxes on these pages may be placed slightly off (or worse if several broken pages ` +
-        `are adjacent). This almost always means the file was saved before the whole chapter ` +
-        `was scrolled through (lazy-loaded images never got fetched), or an image resource ` +
-        `didn't survive the save/unpack. Re-save after scrolling to the very bottom first, ` +
-        `or extract straight from the live site instead.`
-      );
-    }
-  }
 
   // ── 3. Extract boxes ──────────────────────────────────────────────────────
   //
@@ -2728,7 +2723,7 @@ SCRIPT_MOI_JS = r"""/**
   const output = {
     extractedAt:      new Date().toISOString(),
     pageURL:          window.location.href,
-    scriptVersion:    'v13-ailosy-broken-img-fallback',
+    scriptVersion:    'v14-ailosy-column-geometry',
     coordSystem:      'ratios — per-page (xRatio/yRatio) AND global (xRatioGlobal/yRatioGlobal)',
     totalPages:       pages.length,
     totalTextBoxes:   assigned,
@@ -2749,8 +2744,6 @@ SCRIPT_MOI_JS = r"""/**
   if (duplicatesRemoved > 0) {
     console.log(`   (${duplicatesRemoved} duplicate panel(s) were auto-removed before export.)`);
   }
-  console.log('   If any ⚠️ warnings appeared above, check that all page images are');
-  console.log('   fully loaded and visible before running this script.');
 
 })();"""  # tooning.studio.ailosy.com (per-page box-layer layout)
 
@@ -2995,6 +2988,9 @@ def unpack_mhtml(mhtml_path, log_cb=None):
     html_text = html_part["payload"].decode(html_part["charset"], errors="replace")
     for url in sorted(url_to_local, key=len, reverse=True):
         html_text = html_text.replace(url, url_to_local[url])
+        # Inside HTML attributes "&" is written as "&amp;". Signed image
+        # URLs (?Expires=..&Signature=..) only match in this escaped form.
+        html_text = html_text.replace(url.replace("&", "&amp;"), url_to_local[url])
 
     # Strip ALL <link rel="modulepreload"/"preload"/"prefetch"> hints,
     # unconditionally -- whether their href points at an unresolved live
@@ -3314,39 +3310,6 @@ def _extract_textboxes_once(source, is_url, output_json_path, log_cb=None, headl
             }
         """, timeout=180000)
 
-    def _wait_for_images(page, max_wait_ms):
-        """
-        Actively polls (instead of a single fixed-length sleep) until every
-        currently-known page image finishes loading, or max_wait_ms elapses.
-        A single check right after scrolling is exactly what causes
-        intermittent misalignment on a live site: an image can genuinely
-        still be mid-download at that instant, and checking only once
-        catches it "not loaded" even though it finishes a moment later --
-        which is why re-running the same job a second time often "fixes"
-        it (everything's cached by then). Polling instead of sleeping once
-        means we only wait as long as actually needed, and no longer than
-        max_wait_ms.
-        Returns the list of image labels still not loaded when it gives up.
-        """
-        return page.evaluate("""
-            async () => {
-                function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-                const imgs = Array.from(document.querySelectorAll(
-                    '.losy-editor-viewer-layer-image__panel img, img[title]'
-                ));
-                const isPending = img => !(img.complete && img.naturalWidth > 0);
-                const deadline = Date.now() + %d;
-                let pending = imgs.filter(isPending);
-                while (pending.length && Date.now() < deadline) {
-                    await sleep(300);
-                    pending = imgs.filter(isPending);
-                }
-                return pending.map(img =>
-                    (img.getAttribute('title') || img.src || '(no title)').split(/\\r?\\n/)[0]
-                );
-            }
-        """ % max_wait_ms, timeout=max_wait_ms + 10000)
-
     # Every temp folder this run creates is tracked here and deleted when
     # the run ends (success OR failure), so nothing is left behind.
     temp_dirs = []
@@ -3558,61 +3521,11 @@ def _extract_textboxes_once(source, is_url, output_json_path, log_cb=None, headl
             except Exception as scroll_err:
                 log("  (scroll-through step hit an issue, continuing anyway: %s)" % scroll_err)
 
-            # ── Actively wait for any not-yet-loaded page images, then
-            #    report which (if any) are still broken. This matters most
-            #    for the "saved .html/.mhtml file" case: if an image never
-            #    made it into the saved page (e.g. it was lazy-loaded and
-            #    the chapter wasn't scrolled through before saving, or the
-            #    resource didn't survive the save/unpack), it will NEVER
-            #    load here either -- there's no network fallback for a
-            #    local file, so there's nothing to gain from waiting long.
-            #
-            #    For a LIVE site, though, a single fixed sleep right after
-            #    scrolling is exactly what caused the intermittent
-            #    misalignment this is guarding against: an image can
-            #    genuinely still be mid-download at that instant. So for a
-            #    live URL, this polls (rather than sleeping once) for up
-            #    to 15s, and if anything's still pending, scrolls through
-            #    again and gives it a second, shorter poll -- instead of
-            #    requiring a manual re-run to "get lucky" on timing.
-            first_wait_ms = 15000 if is_url else 3000
-            try:
-                broken = _wait_for_images(page, first_wait_ms)
-            except Exception as img_check_err:
-                log("  (image-load check skipped: %s)" % img_check_err)
-                broken = []
-
-            if broken and is_url:
-                log("  %d image(s) still not loaded after %.0fs -- scrolling through "
-                    "again and giving them more time ..." % (len(broken), first_wait_ms / 1000))
-                try:
-                    _scroll_through(page)
-                except Exception:
-                    pass
-                try:
-                    broken = _wait_for_images(page, 10000)
-                except Exception as img_check_err:
-                    log("  (second image-load check skipped: %s)" % img_check_err)
-
-            if broken:
-                log("  WARNING: %d page image(s) failed to load: %s" % (
-                    len(broken), ", ".join(broken[:10]) + (" ..." if len(broken) > 10 else "")
-                ))
-                if not is_url:
-                    log("  This usually means the saved file was created before the whole "
-                        "chapter was scrolled through (so these images were never fetched "
-                        "into the save), or the image resource didn't survive the "
-                        "save/unpack. The extraction script will estimate positions for "
-                        "these pages, but for fully correct placement, re-save the page "
-                        "after scrolling all the way to the bottom first, or extract "
-                        "directly from the live site/URL instead.")
-                else:
-                    log("  These images never fully loaded even after two scroll/wait "
-                        "passes -- this run's positions for those pages may still be "
-                        "estimated. This is usually a slow/unstable connection; if it "
-                        "keeps happening, try running again once, or check your network.")
-            else:
-                log("  All page images loaded OK.")
+            # Page positions are calculated from the image column, so there
+            # is no need to wait for the pictures. A live page still gets a
+            # short pause for its text boxes to finish rendering.
+            if is_url:
+                page.wait_for_timeout(1500)
 
             log("Running extraction script ...")
 
@@ -4470,13 +4383,13 @@ class PlacerTab(ttk.Frame):
 
                 # ── Step 2: placement plan (scale-invariant, independent of resize) ──
                 self.after(0, lambda p=prefix: self._status("%sBuilding placement plan..." % p))
-                dbg = debug_scale_info(files_info, data)
+                dbg = debug_scale_info(files_info, data, resize_width)
                 if dbg is not None:
                     self.after(0, lambda dbg=dbg: self._log(
-                        "Scale check: web_total_h=%.2f  orig_total_h(sum of PSD headers)=%.2f  design_scale=%.6f" %
-                        (dbg["web_total_h"], dbg["orig_total_h"], dbg["design_scale"])))
+                        "Scale check (all measured at %.0fpx wide): web_total_h=%.2f  orig_total_h(sum of PSD heights)=%.2f  design_scale=%.6f" %
+                        (dbg["ref_width"], dbg["web_total_h"], dbg["orig_total_h"], dbg["design_scale"])))
                 try:
-                    per_file_boxes = build_plan(files_info, data)
+                    per_file_boxes = build_plan(files_info, data, resize_width)
                 except ValueError as e:
                     failed.append((name, "Cannot build plan: %s" % e))
                     self.after(0, lambda e=e: self._log("! Cannot build plan: %s -- skipping this chapter." % e))
