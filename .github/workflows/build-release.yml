@@ -45,7 +45,7 @@ jobs:
           path: "dist/Add type-win.zip"
 
   build-mac:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
